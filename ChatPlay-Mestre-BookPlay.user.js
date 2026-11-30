@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.9
+// @version      3.0.10
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.9';
+  const VERSAO = '3.0.10';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -588,7 +588,8 @@
         const venc = dataBR(p.DueDate);
         const dias = Number(p.Delay) || 0;
         return {
-          numero: p.InstallmentNumber, vencimento: p.DueDate || '', original: valorX(p, 'Amount'), aberto, dias,
+          // liquido = o aberto com multa e juros (NetAmount), o mesmo valor do «Saldo total» do ChatPlay
+          numero: p.InstallmentNumber, vencimento: p.DueDate || '', original: valorX(p, 'Amount'), aberto, liquido: valorX(p, 'NetAmount'), dias,
           atrasada: aberto > 0 && (dias > 0 || (venc != null && venc < hoje))
         };
       });
@@ -598,6 +599,8 @@
       return {
         nrdoc: String(doc.DocumentNumber ?? ''),
         totalAberto: soma(abertas),
+        // Com multa e juros: soma do líquido das parcelas abertas (= UpdatedTotalValue do contrato)
+        totalComJuros: abertas.reduce((t, p) => t + p.liquido, 0) || valorX(doc, 'UpdatedTotalValue'),
         totalAtualizado: valorX(doc, 'UpdatedTotalValue'),
         saldoAtualizado: valorX(doc, 'UpdatedRemainingValue'),
         valorParcela: moda(parcelas.map(p => p.original)) || abertas[0]?.original || 0,
@@ -2876,6 +2879,11 @@ select.entrada{padding-right:8px}
 .valores-topo{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:8px 14px 10px;border-bottom:1px dashed var(--border)}
 .valores-topo span{font-size:12px;color:var(--muted-foreground)}
 .valores-topo b{font-size:18px;font-variant-numeric:tabular-nums}
+.valores-topo.dois{display:grid;grid-template-columns:1fr 1fr;align-items:start}
+.valores-topo.dois>div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.valores-topo.dois>div+div{text-align:right}
+.valores-topo.dois b{font-size:16px}
+.valores-topo.dois b.juros{color:var(--destructive)}
 .opc{display:grid;grid-template-columns:1fr auto;gap:0 10px;padding:9px 14px}
 .opc+.opc{border-top:1px solid var(--border)}
 .opc span{font-weight:600}
@@ -3384,6 +3392,16 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       if (forcar) aviso('Abra uma conversa no ChatPlay primeiro.', 'alerta');
       return;
     }
+    // Outro cliente: some com tudo do anterior JÁ, antes de buscar. Sem isto a Proposta
+    // redesenhava com os valores e a mensagem do cliente anterior enquanto o novo carregava.
+    if (ui.dados && ui.dados.atendimentoId !== id) {
+      ui.dados = null;
+      ui.edicoes = {};
+      ui.setorManual = false;
+      ui.modeloId = null;
+      ui.contratoIdx = 0;
+      ui.setor = null;
+    }
     ui.carregando = true;
     ui.erro = null;
     desenhar();
@@ -3754,6 +3772,15 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     if (!previa) return;
     const setor = ui.setor;
     const modelo = modelosDe(setor).find(x => x.id === ui.modeloId) || modeloEmUso(setor);
+    // Buscando o cliente aberto: nada de proposta até os valores DELE chegarem
+    if (ui.carregando && ponte.atendimentoId && ui.dados?.atendimentoId !== ponte.atendimentoId) {
+      previa.className = 'balao vazio';
+      previa.textContent = 'Carregando o cliente…';
+      previa.removeAttribute('data-hora');
+      corpo.querySelector('#opcoes').innerHTML = '<div class="esqueleto" style="width:70%"></div><div class="esqueleto" style="width:50%;margin-top:10px"></div>';
+      for (const id of ['bt-copiar', 'bt-colocar', 'bt-enviar']) { const b = rodape.querySelector('#' + id); if (b) b.disabled = true; }
+      return;
+    }
     const p = montarProposta();
     const vazio = !Object.values(entradaAtual()).some(v => v > 0);
     previa.className = vazio ? 'balao vazio' : 'balao';
@@ -3761,9 +3788,20 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     else { previa.innerHTML = formatarWhats(p.texto); previa.dataset.hora = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }); }
     const total = p.resumo[0];
     const opcoes = vazio ? [] : opcoesDaProposta(setor, modelo?.texto);
+    // Em atraso: os dois totais lado a lado. A proposta continua calculada sobre o SEM juros
+    // (regra de sempre); o com multa e juros é o mesmo valor do «Saldo total» do ChatPlay.
+    const tipoAtual = SETORES[setor].tipo;
+    const ent = entradaAtual();
+    const comJuros = tipoAtual === 'atualizado' ? ent.totalAtualizado || 0 : contratoAtual()?.totalComJuros || 0;
+    const topo = tipoAtual === 'emDia'
+      ? `<div class="valores-topo"><span>${esc(total.rotulo)} em aberto</span><b>${esc(total.valor)}</b></div>`
+      : `<div class="valores-topo dois">
+           <div><span>Em aberto sem juros</span><b>${esc(Dinheiro.formatar(ent.totalAberto || 0))}</b></div>
+           <div title="Com multa e juros, como no «Saldo total» do ChatPlay (só deste contrato)"><span>Atualizado com multa e juros</span><b class="juros">${comJuros ? esc(Dinheiro.formatar(comJuros)) : '—'}</b></div>
+         </div>`;
     corpo.querySelector('#opcoes').innerHTML = vazio
       ? '<div class="lista-vazia">Sem valores para este cliente ainda.</div>'
-      : `<div class="valores-topo"><span>${esc(total.rotulo)} em aberto</span><b>${esc(total.valor)}</b></div>
+      : `${topo}
          ${opcoes.map(o => `<div class="opc ${o.principal ? 'principal' : ''}"><span>${esc(o.nome)}</span><b>${esc(o.por)}</b><small>${o.de ? 'de ' + esc(o.de) : ''}</small><small>${esc(o.extra)}</small></div>`).join('')}`;
     for (const id of ['bt-copiar', 'bt-colocar', 'bt-enviar']) { const b = rodape.querySelector('#' + id); if (b) b.disabled = vazio; }
     const env = rodape.querySelector('#bt-enviar');
