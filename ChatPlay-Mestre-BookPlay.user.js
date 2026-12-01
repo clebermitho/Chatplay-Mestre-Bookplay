@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.12
+// @version      3.0.13
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.12';
+  const VERSAO = '3.0.13';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -414,7 +414,19 @@
         PERGUNTA_FINAL
     },
     {
-      id: 'padrao:play12', titulo: 'Proposta padrão', setores: ['Play1', 'Play2'], fixo: true,
+      id: 'padrao:play1', titulo: 'Proposta padrão', setores: ['Play1'], fixo: true,
+      texto:
+        'Segue as propostas que temos hoje vigentes para seu contrato:\n\n' +
+        OPCOES_QUITACAO +
+        '{{#TEM_ANUIDADE}}*{{N}} - Anuidade* (12 parcelas) de *{{ANUIDADE_SEM_DESCONTO}}* por *{{ANUIDADE_DESCONTO}}* à vista via PIX ou no cartão de crédito em 12x de *{{ANUIDADE_12X}}*\n\n{{/TEM_ANUIDADE}}' +
+        '{{#TEM_SEMESTRAL}}*{{N}} - Semestral* (6 parcelas) de *{{SEMESTRAL_SEM_DESCONTO}}* por *{{SEMESTRAL_DESCONTO}}* à vista via PIX ou no cartão de crédito em 6x de *{{SEMESTRAL_6X}}*\n\n{{/TEM_SEMESTRAL}}' +
+        '{{#TEM_JUNCAO}}*{{N}} - Junção* (parcelas em atraso + a vencer) de *{{JUNCAO_SEM_DESCONTO}}* por *{{JUNCAO_DESCONTO}}* Vencimento: *HOJE*\n\n{{/TEM_JUNCAO}}' +
+        '{{#TEM_ATRASO}}*{{N}} - Regularizar parcelas em atraso* no valor de *{{PARCELA_ATRASO}}* (PIX ou cartão de crédito)\n\n{{/TEM_ATRASO}}' +
+        '*{{N}} - Contraproposta da parte do Cliente*\n\n' +
+        PERGUNTA_FINAL
+    },
+    {
+      id: 'padrao:play12', titulo: 'Proposta padrão', setores: ['Play2'], fixo: true,
       texto:
         'Segue as propostas que temos hoje vigentes para seu contrato:\n\n' +
         OPCOES_QUITACAO +
@@ -938,6 +950,7 @@
       abordagemAuto: true,
       abordagemAcordoSistema: true,
       abordagemNegociacao: true,
+      abordagemContatos: false,   // site e 0800 do produto na abordagem (desligado: ver comContatos)
       rec: { aleatoria: true, selecionados: [], agendadoPara: 0, pasta: '', minutos: 30, usarTempo: false },
       crono: { minutos: 60, alertaMin: 5, auto: true },
       papel: { ativo: false, tipo: 'nenhum', preset: 'aurora', ajuste: 'cover', x: 50, y: 50, veu: 35 },
@@ -2341,6 +2354,24 @@
       return { tipo: 'abordagem' };
     }
 
+    /**
+     * Site e 0800 na abordagem (chave em Abordar, desligada por padrão: o cliente que liga ou
+     * entra no site antes do registro produtivo some do ChatPlay). O 0800 é o do PRODUTO
+     * comprado (a instituição do cliente), nunca o do canal de entrada. Coren não tem.
+     * Entra logo depois do protocolo; sem protocolo, depois da apresentação; senão, no fim.
+     */
+    function comContatos(texto, tipo, instituicao) {
+      if (!cfg.abordagemContatos || !['abordagem', 'acordo', 'quebra', 'negociacao'].includes(tipo)) return texto;
+      if (!texto || /^Coren\b/i.test(String(instituicao || ''))) return texto;
+      const linha = `Caso possua alguma dúvida acesse: pagueplay.com.br ou ligue no SAC: ${sacDe(instituicao)}`;
+      const linhas = texto.split('\n');
+      let i = linhas.findIndex(l => /protocolo/i.test(l));
+      if (i < 0) i = linhas.findIndex(l => /negocia[çc][ãa]o de d[ée]bitos/i.test(l));
+      if (i < 0) return texto + '\n' + linha;
+      linhas.splice(i + 1, 0, linha);
+      return linhas.join('\n');
+    }
+
     function montar(dados, { modelo = null, tipo = null } = {}) {
       const { vars, conds, fonteInstituicao } = variaveis(dados);
       const s = situacao(dados);
@@ -2365,7 +2396,8 @@
         conds.TEM_PROX_CONTATO = !!(n.proxFuturo && n.proxContato);
       }
       const m = modelo || modeloEmUso(qual);
-      return { texto: renderizarModelo(m?.texto || '', vars, conds), tipo: qual, fonte: s.fonte, acordo: s.acordo, parcelado: !!conds.ACORDO_PARCELADO, instituicao: vars.INSTITUICAO, fonteInstituicao };
+      const texto = comContatos(renderizarModelo(m?.texto || '', vars, conds), qual, vars.INSTITUICAO);
+      return { texto, tipo: qual, fonte: s.fonte, acordo: s.acordo, parcelado: !!conds.ACORDO_PARCELADO, instituicao: vars.INSTITUICAO, fonteInstituicao };
     }
 
     /** O cabeçalho mostra o nome do contato; o cadastro pode ter outro. Vale qualquer um dos dois. */
@@ -3863,6 +3895,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
         <label class="opcao"><div><b>Abordagem automática</b><small>Ao clicar em «Sim» para iniciar, a apresentação vai para o campo de mensagem (sem enviar).</small></div>${chave('id="ab-auto"', cfg.abordagemAuto, 'Abordagem automática')}</label>
         <label class="opcao"><div><b>Usar acordos do sistema</b><small>Acordo formalizado (aba «Títulos e Acordos») com as parcelas em dia gera a mensagem de acordo.</small></div>${chave('id="ab-sis"', cfg.abordagemAcordoSistema, 'Acordos do sistema')}</label>
         <label class="opcao"><div><b>Usar negociação em andamento</b><small>Última tabulação «Em negociação» antes do dia do próximo contato.</small></div>${chave('id="ab-neg"', cfg.abordagemNegociacao, 'Negociação')}</label>
+        <label class="opcao"><div><b>Site e 0800 na abordagem</b><small>Acrescenta «Caso possua alguma dúvida acesse: pagueplay.com.br ou ligue no SAC». O 0800 é o do produto comprado: Faculdade Bookplay 0800 777 2020 · Bookplay 0800 779 6000 · Mundial Editora 0800 779 4000.</small></div>${chave('id="ab-contatos"', cfg.abordagemContatos, 'Site e 0800')}</label>
         <div class="opcao"><div><b>Acordo no cartão em</b><small>A mesma escolha do «Cartão em» da Proposta.</small></div><div class="segmento" id="ab-cartao"><button type="button" data-n="12" aria-pressed="${cfg.calc.parcelasCartao !== 21}">12×</button><button type="button" data-n="21" aria-pressed="${cfg.calc.parcelasCartao === 21}">21×</button></div></div>
       </div>
       <div class="secao"><span>Mensagens de pagamento</span></div>
@@ -3879,6 +3912,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     corpo.querySelector('#ab-auto').addEventListener('change', e => { cfg.abordagemAuto = e.target.checked; salvarCfg(); });
     corpo.querySelector('#ab-sis').addEventListener('change', e => { cfg.abordagemAcordoSistema = e.target.checked; salvarCfg(); desenhar(); });
     corpo.querySelector('#ab-neg').addEventListener('change', e => { cfg.abordagemNegociacao = e.target.checked; salvarCfg(); desenhar(); });
+    corpo.querySelector('#ab-contatos').addEventListener('change', e => { cfg.abordagemContatos = e.target.checked; salvarCfg(); desenhar(); });
     corpo.querySelectorAll('#ab-cartao [data-n]').forEach(b => b.addEventListener('click', () => { cfg.calc.parcelasCartao = Number(b.dataset.n) === 21 ? 21 : 12; salvarCfg(); desenhar(); }));
     corpo.querySelectorAll('[data-ir-msg]').forEach(b => b.addEventListener('click', () => { ui.filtro = b.dataset.irMsg; irPara('mensagens'); }));
     const textoDe = t => renderizarModelo(modeloEmUso(t)?.texto || '', abordagem.variaveis(d).vars, {});
