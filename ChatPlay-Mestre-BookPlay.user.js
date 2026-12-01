@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.14
+// @version      3.0.15
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.14';
+  const VERSAO = '3.0.15';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -778,8 +778,13 @@
     const resultado = quebra => ({ quebra, valor: final, vencimento: `${dd(venc.getDate())}/${dd(venc.getMonth() + 1)}`, parcelado: /primeiro vencimento/i.test(det), vezes: Number(det.match(/no valor de R\$\s*[\d.,]+\s*em\s*(\d+)\s*x/i)?.[1]) || 0 });
     if (venc >= hoje) return resultado(false);
     const dias = Math.round((hoje - venc) / 864e5);
-    // Vale também na virada do mês (venceu 30/11, hoje 01/12): a trava do «mesmo mês» da
-    // Ferramenta saiu em 01/12/2026, a pedido do Cleber.
+    // Quebra (01/12/2026, a pedido do Cleber):
+    //  - enquanto o vínculo do acordo está ativo (próximo contato desta tabulação é hoje ou
+    //    depois), o cliente ainda pode pagar: é quebra, por mais dias que tenham passado;
+    //  - sem vínculo ativo, vale o vencido há 1 ou 2 dias, também na virada do mês
+    //    (a trava do «mesmo mês» da Ferramenta saiu).
+    const prox = dataBR(String(doc.proxCtato || '').slice(0, 10));
+    if (prox && prox >= hoje) return resultado(true);
     return dias >= 1 && dias <= 2 ? resultado(true) : null;
   }
 
@@ -2350,6 +2355,10 @@
       if (pelaTab && !(pelaTab.parcelado && sisEmDia)) return { tipo: pelaTab.quebra ? 'quebra' : 'acordo', acordo: pelaTab, fonte: 'pela tabulação de acordo' };
       if (sisEmDia) return { tipo: 'acordo', acordo: sis, fonte: 'pelo acordo do sistema' };
       if (sis?.quebra) return { tipo: 'quebra', acordo: sis, fonte: 'pelo acordo do sistema (parcela vencida)' };
+      // Parcela vencida há mais tempo, mas o vínculo do «Acordo Fechado» ainda está ativo: dá para pagar
+      if (sis?.situacao === 'atrasado' && vinculoDaTabulacao(dados?.tabulacoes)?.tipo === 'acordo') {
+        return { tipo: 'quebra', acordo: sis, fonte: 'pelo acordo do sistema (vencido, vínculo ativo)' };
+      }
       const neg = cfg.abordagemNegociacao ? negociacaoEmAndamento(dados?.tabulacoes) : null;
       if (neg) return { tipo: 'negociacao', negociacao: neg, fonte: 'pela última tabulação' };
       return { tipo: 'abordagem' };
