@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.11
+// @version      3.0.12
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.11';
+  const VERSAO = '3.0.12';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -3604,7 +3604,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       </div>
       ${!compacto && d.contratos.length > 1 ? `<div class="contratos-caixa" style="padding-top:12px"><div class="sub-rotulo">${d.contratos.length} contratos</div><div class="contratos">${d.contratos.map((c, i) => `
         <button type="button" class="contrato" data-contrato="${i}" aria-pressed="${i === ui.contratoIdx}"><b>${esc(c.nrdoc)}</b><small>${Dinheiro.formatar(c.totalAberto)} em aberto</small></button>`).join('')}</div></div>` : ''}
-      ${!compacto && !d.contratos.length ? '<div class="aviso" style="margin:0 14px 12px">O ChatPlay não trouxe títulos para esta conversa. Preencha os valores à mão.</div>' : ''}
+      ${!compacto && !d.contratos.length ? `<div class="aviso" style="margin:0 14px 12px">A consulta «Títulos» do ChatPlay veio vazia para este cliente, então não há valor original para a proposta.${cli.saldoTotal ? ` O saldo de ${esc(Dinheiro.formatar(cli.saldoTotal))} do cadastro já tem multa e juros.` : ''} Preencha o valor original à mão em «Ajustar setor, valores e descontos».</div>` : ''}
       ${situacaoDoCliente(d)}
     </div>`;
   }
