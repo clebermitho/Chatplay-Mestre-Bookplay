@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.13
+// @version      3.0.14
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.13';
+  const VERSAO = '3.0.14';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -778,8 +778,9 @@
     const resultado = quebra => ({ quebra, valor: final, vencimento: `${dd(venc.getDate())}/${dd(venc.getMonth() + 1)}`, parcelado: /primeiro vencimento/i.test(det), vezes: Number(det.match(/no valor de R\$\s*[\d.,]+\s*em\s*(\d+)\s*x/i)?.[1]) || 0 });
     if (venc >= hoje) return resultado(false);
     const dias = Math.round((hoje - venc) / 864e5);
-    const mesmoMes = venc.getMonth() === hoje.getMonth() && venc.getFullYear() === hoje.getFullYear();
-    return dias >= 1 && dias <= 2 && mesmoMes ? resultado(true) : null;
+    // Vale também na virada do mês (venceu 30/11, hoje 01/12): a trava do «mesmo mês» da
+    // Ferramenta saiu em 01/12/2026, a pedido do Cleber.
+    return dias >= 1 && dias <= 2 ? resultado(true) : null;
   }
 
   /**
@@ -827,7 +828,7 @@
         quebra: vencidas.length > 0 && (() => {
           const v = dataBR(prox.DueDate);
           const dias = v ? Math.round((hoje - v) / 864e5) : 0;
-          return dias >= 1 && dias <= 2 && v.getMonth() === hoje.getMonth() && v.getFullYear() === hoje.getFullYear();
+          return dias >= 1 && dias <= 2; // também na virada do mês (01/12/2026)
         })(),
         valor: Dinheiro.deTexto(prox.InstallmentValue),
         vencimento: String(prox.DueDate || '').slice(0, 5),
