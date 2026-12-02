@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.15
+// @version      3.0.16
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.15';
+  const VERSAO = '3.0.16';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -626,6 +626,42 @@
     });
   }
 
+  /**
+   * Contratos que o CADASTRO lista no campo «Venda.NrDocumento», ex.:
+   * «80962379 08/07/2026 CONSELHO REGION (8931)  , 12557966 04/11/2022 LIFE - TUPÃ (1401) Faturada».
+   * A aba «Títulos» (toolbar 5) só traz os contratos do código de cliente ligado ao TELEFONE da
+   * conversa; outro produto do mesmo CPF pode estar em outro código e não vir (caso de 02/12/2026).
+   */
+  function contratosDoCadastro(texto) {
+    const lista = [];
+    for (const parte of String(texto || '').split(/\s*,\s*(?=\d{5,}\b)/)) {
+      const m = parte.trim().match(/^(\d{5,})\b\s*(\d{2}\/\d{2}\/\d{4})?\s*(.*)$/);
+      if (!m) continue;
+      const resto = m[3].trim();
+      const situacao = resto.match(/\b(Faturada|Cancelada|Quitada|Liquidada|Ativa|Aberta)\s*$/i)?.[1] || '';
+      const produto = resto.replace(/\b(Faturada|Cancelada|Quitada|Liquidada|Ativa|Aberta)\s*$/i, '')
+        .replace(/\s*\(\d+\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!lista.some(c => c.nrdoc === m[1])) lista.push({ nrdoc: m[1], data: m[2] || '', produto, situacao });
+    }
+    return lista;
+  }
+
+  /**
+   * Os títulos que chegaram cobrem a dívida do cadastro? Dois sinais:
+   *  - contrato listado no cadastro (não cancelado/quitado) que não veio nos títulos;
+   *  - «Saldo total» do cadastro (DebitoTotal, com juros) bem maior que a soma dos contratos com juros.
+   */
+  function conferirContratos(cliente, contratos) {
+    const tem = new Set((contratos || []).map(c => String(c.nrdoc)));
+    const faltando = (cliente?.contratosCadastro || [])
+      .filter(c => !tem.has(c.nrdoc) && !/cancel|quitad|liquidad/i.test(c.situacao));
+    const somaComJuros = (contratos || []).reduce((t, c) => t + (c.totalComJuros || c.totalAtualizado || 0), 0);
+    const saldo = cliente?.saldoTotal || 0;
+    // R$ 50 ou 5% do saldo de folga: juros do dia e arredondamentos não disparam o aviso
+    const saldoNaoBate = (contratos || []).length > 0 && saldo > 0 && saldo - somaComJuros > Math.max(5000, saldo * 0.05);
+    return { faltando, saldoNaoBate, somaComJuros, saldo };
+  }
+
   /** contact do GET /contacts/{atendimento} → dados do cliente. */
   function normalizarContato(contato) {
     const c = contato || {};
@@ -674,6 +710,7 @@
       diasAtraso: dias ? parseInt(dias[1], 10) : null,
       parcelasVencidas: vencidas ? parseInt(vencidas[1], 10) : null,
       protocolo: protocolo ? protocolo[1] : '',
+      contratosCadastro: contratosDoCadastro(campos['Venda.NrDocumento']),
       protocoloAtendimento: protocoloAtendimento ? protocoloAtendimento[1] : '',
       setorVinculado: campos.SetorVinculado || '',
       setorDepartamento: campos.SetorDepartamento || '',
@@ -913,7 +950,8 @@
     module.exports = {
       Dinheiro, SETORES, calcular, renderizarModelo, MODELOS_FIXOS, normalizarContratos, normalizarContato,
       acordoDaTabulacao, setorPeloVinculo, normalizarNome, CONDICOES, VARIAVEIS_GERAIS, formatarTel, corrigirSaudacao, chaveTel, departamentoCurto, instituicaoDoPlano, instituicaoDaPasta, corenDoCliente, moda,
-      setorDaQualidade, acordoDoSistema, ultimaTabulacao, negociacaoEmAndamento, vinculoDaTabulacao, ehUsuarioPaguePlay, setorDaPasta
+      setorDaQualidade, acordoDoSistema, ultimaTabulacao, negociacaoEmAndamento, vinculoDaTabulacao, ehUsuarioPaguePlay, setorDaPasta,
+      contratosDoCadastro, conferirContratos
     };
     return;
   }
@@ -1303,6 +1341,42 @@
     };
   }
 
+  /**
+   * Contratos do MESMO CPF que a aba «Títulos» desta conversa não trouxe (02/12/2026: telefone ligado
+   * ao contrato do Coren, matrícula da Faculdade em outro código de cliente). Usa a busca de histórico
+   * do próprio ChatPlay (só consulta) e os títulos dos outros atendimentos achados. Falhou = segue
+   * só com o aviso.
+   */
+  async function contratosDeOutrosAtendimentos(id, cliente, jaTem) {
+    const soDigitos = v => String(v || '').replace(/\D/g, '');
+    const cpf = soDigitos(cliente.cpf);
+    const tel = soDigitos(cliente.telefone).replace(/^55(?=\d{10,11}$)/, '');
+    const outros = new Map();
+    for (const termo of [cpf, tel].filter(t => t.length >= 10)) {
+      const lista = await chamarApi('/clients/searchHistory', { metodo: 'POST', corpo: { strBusca: termo } }).catch(() => []);
+      for (const a of Array.isArray(lista) ? lista : []) {
+        const n = Number(a.IdUltOCAtendimento);
+        if (!(n > 0) || n === Number(id) || outros.has(n)) continue;
+        // Outra pessoa com CPF parecido não entra
+        if (cpf && a.CPF && soDigitos(a.CPF) !== cpf) continue;
+        outros.set(n, String(a.NomeCanal || '').trim());
+      }
+      if (outros.size) break;
+    }
+    const ids = [...outros.keys()].slice(0, 5);
+    const respostas = await Promise.all(ids.map(n => api.toolbarBruto(n, 5).then(r => r?.documents || [], () => [])));
+    const novos = [];
+    respostas.forEach((docs, k) => {
+      for (const doc of docs) {
+        const nr = String(doc.DocumentNumber ?? '');
+        if (!nr || jaTem.has(nr)) continue;
+        jaTem.add(nr);
+        novos.push({ ...normalizarContratos([doc])[0], origem: { atendimento: ids[k], canal: outros.get(ids[k]) } });
+      }
+    });
+    return novos;
+  }
+
   /** Tudo de um atendimento, em paralelo, com cache curto. */
   const cacheClientes = new Map();
   function carregarCliente(id, forcar = false) {
@@ -1315,15 +1389,25 @@
       tabulacoesDe(id, forcar).catch(() => []),
       api.toolbar(id, 3).catch(() => []),
       api.toolbar(id, 6).catch(() => [])
-    ]).then(([contato, titulos, tabulacoes, qualidade, acordos]) => {
+    ]).then(async ([contato, titulos, tabulacoes, qualidade, acordos]) => {
       const cliente = normalizarContato(contato);
       const q = setorDaQualidade(qualidade);
       const qualidadeValida = q && q.setor && q.dias != null && q.dias <= (Number(cfg.calc.diasQualidade) || 30);
       const doVinculo = setorPeloVinculo(cliente.setorVinculado, true);
+      let contratos = normalizarContratos(titulos?.documents);
+      const antes = conferirContratos(cliente, contratos);
+      // Também com «Títulos» vazio: o contrato pode estar em outro código de cliente do mesmo CPF
+      if (antes.faltando.length || antes.saldoNaoBate) {
+        const trazidos = await contratosDeOutrosAtendimentos(id, cliente, new Set(contratos.map(c => c.nrdoc))).catch(() => []);
+        contratos = contratos.concat(trazidos);
+      }
+      // Nome do produto (do cadastro) em cada contrato, para a pessoa saber qual é qual
+      for (const c of contratos) c.produto = cliente.contratosCadastro.find(x => x.nrdoc === c.nrdoc)?.produto || '';
       return {
         atendimentoId: id,
         cliente,
-        contratos: normalizarContratos(titulos?.documents),
+        contratos,
+        conferencia: conferirContratos(cliente, contratos),
         regra: lerRegraDesconto(titulos?.discountsRules),
         tabulacoes,
         ultimaTabulacao: ultimaTabulacao(tabulacoes),
@@ -2949,6 +3033,10 @@ select.entrada{padding-right:8px}
 .contrato{flex:none;display:flex;flex-direction:column;align-items:flex-start;padding:7px 11px;border-radius:12px;border:1px solid var(--border);background:var(--background);text-align:left}
 .contrato b{font-size:12px}
 .contrato small{font-size:11px;color:var(--muted-foreground)}
+.contrato small.de-fora{color:#b45309;font-weight:600}
+.aviso-contratos{margin:0 0 12px;display:flex;flex-direction:column;gap:6px;line-height:1.45}
+.aviso-contratos .conferi{display:flex;align-items:center;gap:8px;margin-top:2px;font-weight:600;cursor:pointer}
+.aviso-contratos .conferi input{width:16px;height:16px;accent-color:var(--primary);cursor:pointer}
 .contrato[aria-pressed=true]{border-color:var(--primary);background:color-mix(in srgb,var(--primary) 9%,var(--background));box-shadow:0 0 0 1px var(--primary)}
 
 /* ── proposta ── */
@@ -3645,7 +3733,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
         ${dado(cli.desdeRotulo || 'Desde', /pr[óo]xima/i.test(cli.desdeRotulo || '') ? 'documento' : 'alerta', (cli.desde || '').replace(/\s*\(.*\)\s*$/, ''))}
       </div>
       ${!compacto && d.contratos.length > 1 ? `<div class="contratos-caixa" style="padding-top:12px"><div class="sub-rotulo">${d.contratos.length} contratos</div><div class="contratos">${d.contratos.map((c, i) => `
-        <button type="button" class="contrato" data-contrato="${i}" aria-pressed="${i === ui.contratoIdx}"><b>${esc(c.nrdoc)}</b><small>${Dinheiro.formatar(c.totalAberto)} em aberto</small></button>`).join('')}</div></div>` : ''}
+        <button type="button" class="contrato" data-contrato="${i}" aria-pressed="${i === ui.contratoIdx}" title="${esc([c.produto, c.origem ? 'veio de outro atendimento do mesmo CPF' + (c.origem.canal ? ' (' + c.origem.canal + ')' : '') : ''].filter(Boolean).join(' · '))}"><b>${esc(c.nrdoc)}</b>${c.produto ? `<small>${esc(c.produto)}</small>` : ''}<small>${Dinheiro.formatar(c.totalAberto)} em aberto</small>${c.origem ? '<small class="de-fora">de outro atendimento</small>' : ''}</button>`).join('')}</div></div>` : ''}
       ${!compacto && !d.contratos.length ? `<div class="aviso" style="margin:0 14px 12px">A consulta «Títulos» do ChatPlay veio vazia para este cliente, então não há valor original para a proposta.${cli.saldoTotal ? ` O saldo de ${esc(Dinheiro.formatar(cli.saldoTotal))} do cadastro já tem multa e juros.` : ''} Preencha o valor original à mão em «Ajustar setor, valores e descontos».</div>` : ''}
       ${situacaoDoCliente(d)}
     </div>`;
@@ -3679,6 +3767,39 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     if (cli.ultimoAtendimento) linhasSit.push(['Último', `<small>${esc(cli.ultimoAtendimento.trim().slice(0, 160))}</small>`]);
     if (!linhasSit.length) return '';
     return `<div class="situacao" style="border-top:1px solid var(--border)">${linhasSit.map(([r, v]) => `<div class="sit"><span>${r}</span><div>${v}</div></div>`).join('')}</div>`;
+  }
+
+  /**
+   * Contratos que não batem com o cadastro (02/12/2026, NR 80962379: a conversa trouxe só o contrato
+   * do Coren, R$ 390,31; a matrícula de R$ 5.478,00 estava em outro código de cliente do mesmo CPF).
+   * Enquanto houver aviso, Copiar/Colocar/Enviar só liberam depois de a pessoa marcar «Conferi».
+   */
+  function problemaDeContratos(d = ui.dados) {
+    const c = d?.conferencia;
+    if (!c || !d.contratos?.length) return null;
+    const trazidos = d.contratos.filter(x => x.origem);
+    if (!c.faltando.length && !c.saldoNaoBate && !trazidos.length) return null;
+    return { faltando: c.faltando, saldoNaoBate: c.saldoNaoBate, saldo: c.saldo, soma: c.somaComJuros, trazidos };
+  }
+  const precisaConferir = () => !!problemaDeContratos() && ui.conferido !== ui.dados?.atendimentoId;
+
+  function avisoContratos() {
+    const p = problemaDeContratos();
+    if (!p) return '';
+    const nome = c => `<b>${esc(c.nrdoc)}</b>${c.produto ? ` (${esc(c.produto)})` : ''}`;
+    const partes = [];
+    if (p.trazidos.length) {
+      partes.push(`O ChatPlay não manda ${p.trazidos.length > 1 ? 'os contratos' : 'o contrato'} ${p.trazidos.map(nome).join(', ')} nesta conversa: ${p.trazidos.length > 1 ? 'vieram' : 'veio'} de outro atendimento do mesmo CPF. Escolha acima o contrato que o cliente quer negociar.`);
+    }
+    if (p.faltando.length) {
+      partes.push(`<b>Falta contrato:</b> o cadastro tem ${p.faltando.map(nome).join(', ')}, mas o ChatPlay não mandou os títulos. A proposta <b>não inclui</b> ${p.faltando.length > 1 ? 'esses contratos' : 'esse contrato'}.`);
+    } else if (p.saldoNaoBate) {
+      partes.push(`<b>O saldo não bate:</b> o «Saldo total» do cadastro é ${esc(Dinheiro.formatar(p.saldo))}, e os contratos daqui somam ${esc(Dinheiro.formatar(p.soma))} com juros. Pode haver outro contrato que o ChatPlay não mandou.`);
+    }
+    const grave = p.faltando.length || p.saldoNaoBate;
+    return `<div class="aviso ${grave ? 'erro' : ''} aviso-contratos">${partes.map(t => `<div>${t}</div>`).join('')}
+      <div>Confira o valor no sistema antes de enviar.</div>
+      <label class="conferi"><input type="checkbox" id="chk-conferi" ${ui.conferido === ui.dados?.atendimentoId ? 'checked' : ''}> Conferi o contrato e o valor desta proposta</label></div>`;
   }
 
   /** Regra de desconto que o ChatPlay manda com os títulos: o teto de cada cargo. */
@@ -3735,6 +3856,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     corpo.innerHTML = `
       ${ui.erro ? `<div class="aviso erro">${esc(ui.erro)}</div>` : ''}
       ${cartaoCliente() || semConversa('Abra uma conversa e os valores do cliente aparecem aqui sozinhos. Dá para preencher à mão também.')}
+      ${avisoContratos()}
       <div class="secao"><span>Valores da proposta</span><small>só para você ver · ${esc(SETORES[setor].nome)}</small></div>
       <div class="cartao">
         <div class="valores" id="opcoes"></div>
@@ -3778,6 +3900,10 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       corpo.querySelector('#ajustes-valores').hidden = !ui.ajustarAberto;
     });
     corpo.querySelector('#sel-modelo')?.addEventListener('change', e => { ui.modeloId = e.target.value; resultadoProposta(); });
+    corpo.querySelector('#chk-conferi')?.addEventListener('change', e => {
+      ui.conferido = e.target.checked ? ui.dados?.atendimentoId : null;
+      resultadoProposta();
+    });
     corpo.querySelectorAll('[data-contrato]').forEach(b => b.addEventListener('click', () => {
       ui.contratoIdx = Number(b.dataset.contrato);
       ui.edicoes = {};
@@ -3880,9 +4006,17 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       ? '<div class="lista-vazia">Sem valores para este cliente ainda.</div>'
       : `${topo}
          ${opcoes.map(o => `<div class="opc ${o.principal ? 'principal' : ''}"><span>${esc(o.nome)}</span><b>${esc(o.por)}</b><small>${o.de ? 'de ' + esc(o.de) : ''}</small><small>${esc(o.extra)}</small></div>`).join('')}`;
-    for (const id of ['bt-copiar', 'bt-colocar', 'bt-enviar']) { const b = rodape.querySelector('#' + id); if (b) b.disabled = vazio; }
+    const travado = precisaConferir();
+    for (const id of ['bt-copiar', 'bt-colocar', 'bt-enviar']) {
+      const b = rodape.querySelector('#' + id);
+      if (!b) continue;
+      b.disabled = vazio || travado;
+      if (travado) b.title = 'Marque «Conferi» no aviso de contratos';
+      else if (id === 'bt-colocar') b.title = 'Coloca no campo de mensagem para você revisar';
+      else b.removeAttribute('title');
+    }
     const env = rodape.querySelector('#bt-enviar');
-    if (env && !ui.confirmandoEnvio) { env.className = 'bt primario cresce'; env.innerHTML = `${icone('enviar', 15)}Enviar`; env.disabled = vazio || !ponte.atendimentoId; }
+    if (env && !ui.confirmandoEnvio) { env.className = 'bt primario cresce'; env.innerHTML = `${icone('enviar', 15)}Enviar`; env.disabled = vazio || travado || !ponte.atendimentoId; }
   }
 
   // ── Aba Abordar ─────────────────────────────────────────────────────────
