@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.16
+// @version      3.0.17
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.16';
+  const VERSAO = '3.0.17';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -2439,8 +2439,11 @@
       if (pelaTab && !(pelaTab.parcelado && sisEmDia)) return { tipo: pelaTab.quebra ? 'quebra' : 'acordo', acordo: pelaTab, fonte: 'pela tabulação de acordo' };
       if (sisEmDia) return { tipo: 'acordo', acordo: sis, fonte: 'pelo acordo do sistema' };
       if (sis?.quebra) return { tipo: 'quebra', acordo: sis, fonte: 'pelo acordo do sistema (parcela vencida)' };
-      // Parcela vencida há mais tempo, mas o vínculo do «Acordo Fechado» ainda está ativo: dá para pagar
-      if (sis?.situacao === 'atrasado' && vinculoDaTabulacao(dados?.tabulacoes)?.tipo === 'acordo') {
+      // Parcela vencida há mais tempo, mas o vínculo do «Acordo Fechado» ainda está ativo: dá para pagar.
+      // O vínculo tem de ser de OPERADOR: «Acordo Fechado» tabulado pelo usuário PaguePlay é um acordo
+      // novo feito no PaguePlay, não prova que o acordo antigo do sistema segue de pé (03/12/2026).
+      const vinc = vinculoDaTabulacao(dados?.tabulacoes);
+      if (sis?.situacao === 'atrasado' && vinc?.tipo === 'acordo' && !ehUsuarioPaguePlay(vinc.usuario)) {
         return { tipo: 'quebra', acordo: sis, fonte: 'pelo acordo do sistema (vencido, vínculo ativo)' };
       }
       const neg = cfg.abordagemNegociacao ? negociacaoEmAndamento(dados?.tabulacoes) : null;
