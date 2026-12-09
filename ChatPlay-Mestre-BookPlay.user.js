@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.17
+// @version      3.0.18
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.17';
+  const VERSAO = '3.0.18';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -777,8 +777,10 @@
    *    tabulado outra coisa (proposta, I.A., caixa postal…);
    *  - acordo parcelado («primeiro vencimento») traz o TOTAL: quando a aba
    *    «Acordos» tem a parcela da vez, a abordagem usa a de lá (parcelado: true);
-   *  - vencimento ainda por vir → acordo em dia; vencido há 1 ou 2 dias, no
-   *    mesmo mês → quebra de acordo;
+   *  - vencimento ainda por vir → acordo em dia; vencido há 1 ou 2 dias → quebra
+   *    de acordo (e enquanto o vínculo desta tabulação está ativo);
+   *  - com a aba «Acordos» trazendo esse acordo, quem decide é escolherAcordo (3.0.18):
+   *    esta função vale só quando o acordo ainda não está no sistema;
    *  - acordo tabulado pelo USUÁRIO PaguePlay é ignorado: só acordo de operador
    *    gera a abordagem (vale o de operador mais recente);
    *  - acordo feito no Pagueplay não conta (links no texto não contam como menção).
@@ -791,28 +793,46 @@
     const det = String(doc.detalhes ?? '').replace(/\s+/g, ' ');
     const semLinks = (det + ' ' + (doc.observacao ?? '')).replace(/https?:\/\/\S+/gi, '');
     if (/pagueplay|pague\s*play/i.test(semLinks)) return null;
-    const mV = det.match(/no valor de (R\$\s*[\d.,]+)/i);
-    const valor = mV ? Dinheiro.deTexto(mV[1].replace(/[.,]$/, '')) : 0;
-    const mD = det.match(/vencimento (?:em|para|dia)?\s*(\d{1,2})(?:[\/-](\d{1,2})(?:[\/-](\d{4}))?)?(?!\d)/i);
-    if (!valor || !mD) return null;
+    const mV = det.match(/no valor de (R\$\s*[\d.,]+(?:\s+(?:\+|e)\s+(?:R\$\s*)?[\d.,]*\d)*)/i);
+    const valores = mV ? mV[1].split(/\s+(?:\+|e)\s+/i).map(v => Dinheiro.deTexto(v.replace(/R\$\s*/i, '').replace(/[.,]$/, ''))) : [];
+    const RE_DATA = '(\\d{1,2})(?:[\\/-](\\d{1,2})(?:[\\/-](\\d{4}))?)?(?!\\d)';
+    const mD = det.match(new RegExp(`vencimento (?:em|para|dia)?\\s*${RE_DATA}((?:\\s*(?:,|e)\\s*\\d{1,2}[\\/-]\\d{1,2}(?:[\\/-]\\d{4})?(?!\\d))*)`, 'i'));
+    if (!valores[0] || !mD) return null;
 
     // Data da tabulação: dá o mês e o ano quando o texto não traz
     const feita = /^\d{4}-\d{2}-\d{2}/.test(doc.data || '') ? new Date(+doc.data.slice(0, 4), +doc.data.slice(5, 7) - 1, +doc.data.slice(8, 10)) : dataBR(doc.dtStart) || hoje;
-    const dia = +mD[1];
-    let venc;
-    if (mD[3]) venc = new Date(+mD[3], +mD[2] - 1, dia);
-    else if (mD[2]) {
-      venc = new Date(feita.getFullYear(), +mD[2] - 1, dia);
-      if (venc < new Date(feita.getFullYear(), feita.getMonth() - 1, 1)) venc.setFullYear(venc.getFullYear() + 1); // dez → jan
-    } else {
-      venc = new Date(feita.getFullYear(), feita.getMonth(), dia);
-      if (dia < feita.getDate()) venc = new Date(feita.getFullYear(), feita.getMonth() + 1, dia); // só o dia: o próximo
+    const dataDoTexto = (d1, m1, a1) => {
+      const dia = +d1;
+      let v;
+      if (a1) v = new Date(+a1, +m1 - 1, dia);
+      else if (m1) {
+        v = new Date(feita.getFullYear(), +m1 - 1, dia);
+        if (v < new Date(feita.getFullYear(), feita.getMonth() - 1, 1)) v.setFullYear(v.getFullYear() + 1); // dez → jan
+      } else {
+        v = new Date(feita.getFullYear(), feita.getMonth(), dia);
+        if (dia < feita.getDate()) v = new Date(feita.getFullYear(), feita.getMonth() + 1, dia); // só o dia: o próximo
+      }
+      return v;
+    };
+    const datas = [dataDoTexto(mD[1], mD[2], mD[3])];
+    for (const m of String(mD[4] || '').matchAll(/(\d{1,2})[\/-](\d{1,2})(?:[\/-](\d{4}))?/g)) datas.push(dataDoTexto(m[1], m[2], m[3]));
+    if (datas.some(d => isNaN(d))) return null;
+
+    // Acordo em mais de um pagamento no mesmo texto (09/12/2026, caso real: «no valor de R$ 200,00 + 397,00
+    // … para vencimento em 27/11 e 05/12»). Até a 3.0.17 valia só o 1º par, e o 1º já estava pago.
+    // Com o mesmo número de valores e datas: vale o primeiro pagamento ainda por vencer; todos vencidos,
+    // vale o último. Sem a aba «Acordos» não dá para saber o que foi pago; com ela, quem manda é ela.
+    let valor = valores[0], venc = datas[0];
+    if (valores.length > 1 && valores.length === datas.length) {
+      const pares = valores.map((v, i) => ({ v, d: datas[i] })).sort((a, b) => a.d - b.d);
+      const par = pares.find(p => p.d >= hoje) || pares[pares.length - 1];
+      valor = par.v; venc = par.d;
     }
-    if (isNaN(venc)) return null;
+    if (!valor) return null;
 
     const final = valor;
     const dd = n => String(n).padStart(2, '0');
-    const resultado = quebra => ({ quebra, valor: final, vencimento: `${dd(venc.getDate())}/${dd(venc.getMonth() + 1)}`, parcelado: /primeiro vencimento/i.test(det), vezes: Number(det.match(/no valor de R\$\s*[\d.,]+\s*em\s*(\d+)\s*x/i)?.[1]) || 0 });
+    const resultado = quebra => ({ quebra, valor: final, vencimento: `${dd(venc.getDate())}/${dd(venc.getMonth() + 1)}`, parcelado: /primeiro vencimento/i.test(det), vezes: Number(det.match(/no valor de R\$\s*[\d.,]+\s*em\s*(\d+)\s*x/i)?.[1]) || 0, feitaEm: feita });
     if (venc >= hoje) return resultado(false);
     const dias = Math.round((hoje - venc) / 864e5);
     // Quebra (01/12/2026, a pedido do Cleber):
@@ -847,22 +867,62 @@
     return null;
   }
 
+  const acordoDoPaguePlay = a => Object.entries(a || {}).some(([k, v]) => typeof v === 'string' && /user|usu|oper|sector|setor/i.test(k) && ehUsuarioPaguePlay(v));
+
   /**
-   * Acordo formalizado no sistema (toolbar 6, «Acordos»), o mais recente com
-   * parcela em aberto. Em aberto = sem data de pagamento. Alguma aberta vencida = atrasado.
+   * Acordos que ainda valem na aba «Acordos» (toolbar 6): em cada contrato (NR.DOC), só o
+   * mais novo. O mais velho do mesmo contrato foi substituído: a parcela dele fica sem
+   * pagamento para sempre e não é acordo ativo (09/12/2026: o Mestre achava «atrasado» um
+   * acordo de 2023 nunca pago). Vale também no mesmo dia: na fila real de 09/12 o mesmo
+   * acordo foi refeito até 4 vezes, e só o último (às vezes já pago) vale.
+   * Acordo mais novo feito pelo usuário PaguePlay também substitui os antigos, mas não
+   * gera abordagem. `ultimoEm` = dia do acordo mais novo do cliente, de qualquer contrato.
+   */
+  function acordosVigentes(documentos) {
+    const porDoc = new Map();
+    let ultimoEm = null;
+    for (const d of documentos || []) for (const a of d.agreements || []) {
+      const dia = dataBR(String(a.AgreementDate || '').slice(0, 10));
+      if (dia && (!ultimoEm || dia > ultimoEm)) ultimoEm = dia;
+      const k = String(d.DocumentNumber ?? '');
+      if (!porDoc.has(k)) porDoc.set(k, []);
+      porDoc.get(k).push({ ...a, nrdoc: d.DocumentNumber, dia });
+    }
+    const vigentes = [];
+    for (const lista of porDoc.values()) {
+      lista.sort((a, b) => (Number(b.AgreementCode) || 0) - (Number(a.AgreementCode) || 0));
+      let maisNovo = lista[0];
+      // Pix Automático: depois do acordo parcelado, o sistema registra um acordo «à vista» em PIX com o
+      // TOTAL (visto em 09/12/2026: 19× R$ 183,05 → PIX R$ 3.477,95 11 min depois). O acordo é o parcelado.
+      const antes = lista[1];
+      if (antes && (Number(maisNovo.InstallmentsAgreement) || 0) <= 1 && (Number(antes.InstallmentsAgreement) || 0) > 1 && /pix/i.test(maisNovo.TypeCod || '')
+        && Dinheiro.deTexto(maisNovo.AgreementValue) === Dinheiro.deTexto(antes.AgreementValue)
+        && maisNovo.dia && antes.dia && maisNovo.dia - antes.dia <= 864e5) maisNovo = antes;
+      if (!acordoDoPaguePlay(maisNovo)) vigentes.push(maisNovo);
+    }
+    return { vigentes, ultimoEm };
+  }
+
+  /**
+   * Acordo formalizado no sistema (toolbar 6, «Acordos»), o mais recente com parcela em
+   * aberto entre os que ainda valem (acordosVigentes). Em aberto = sem data de pagamento.
+   * Alguma aberta vencida = atrasado.
    */
   function acordoDoSistema(documentos, hoje = hojeZerado()) {
-    const todos = [];
-    for (const d of documentos || []) for (const a of d.agreements || []) todos.push({ ...a, nrdoc: d.DocumentNumber });
-    todos.sort((a, b) => (Number(b.AgreementCode) || 0) - (Number(a.AgreementCode) || 0));
+    const todos = acordosVigentes(documentos).vigentes;
+    const candidatos = [];
     for (const a of todos) {
-      if (Object.entries(a).some(([k, v]) => typeof v === 'string' && /user|usu|oper|sector|setor/i.test(k) && ehUsuarioPaguePlay(v))) continue;
       const unicas = new Map();
       for (const p of a.installments || []) if (!unicas.has(p.InstallmentNumber)) unicas.set(p.InstallmentNumber, p);
       const parcelas = [...unicas.values()];
       const abertas = parcelas.filter(p => { const pg = String(p.PaymentDate || '').trim(); return !pg || pg.toUpperCase() === 'VAZIO'; });
       if (!abertas.length) continue; // todo pago
       abertas.sort((x, y) => (dataBR(x.DueDate) || 0) - (dataBR(y.DueDate) || 0));
+      candidatos.push({ a, parcelas, abertas });
+    }
+    // Entre contratos diferentes, o acordo mais recente
+    candidatos.sort((x, y) => (Number(y.a.AgreementCode) || 0) - (Number(x.a.AgreementCode) || 0));
+    for (const { a, parcelas, abertas } of candidatos) {
       const vencidas = abertas.filter(p => { const v = dataBR(p.DueDate); return v && v < hoje; });
       const prox = abertas[0];
       return {
@@ -880,10 +940,45 @@
         total: parcelas.length,
         valorAcordo: Dinheiro.deTexto(a.AgreementValue),
         data: String(a.AgreementDate || '').slice(0, 10),
+        feitoEm: a.dia || null,
         setor: a.Sector || '',
         nrdoc: String(a.nrdoc ?? ''),
         parcelado: Math.max(Number(a.InstallmentsAgreement) || 0, parcelas.length) > 1
       };
+    }
+    return null;
+  }
+
+  /**
+   * Acordo ou quebra para a abordagem (3.0.18, 09/12/2026). Até a 3.0.17 a tabulação mandava
+   * sempre: o texto dela não diz o que foi pago, e o Mestre chamou de quebra uma entrada de
+   * R$ 200 paga em 27/11 (o que faltava era a parcela de R$ 397 de 05/12).
+   *  - O «Acordo Fechado» de operador mais recente está na aba «Acordos» (o sistema tem acordo
+   *    feito até 3 dias antes dessa tabulação, ou depois)? Então quem manda é a aba Acordos:
+   *    em dia → acordo; vencido há 1–2 dias, ou vencido com o vínculo dessa tabulação ainda
+   *    ativo → quebra; tudo pago ou acordo velho → nada (segue para negociação/padrão).
+   *  - O acordo ainda não chegou ao sistema (ou a aba não veio) → vale a tabulação, como antes.
+   *  - Sem «Acordo Fechado» de operador → só o sistema (em dia ou vencido há 1–2 dias).
+   * `sistema` = acordoDoSistema(...) e `ultimoNoSistema` = acordosVigentes(...).ultimoEm; os
+   * dois null quando a chave «acordo do sistema» está desligada.
+   */
+  function escolherAcordo({ tabulacoes, sistema = null, ultimoNoSistema = null, hoje = hojeZerado() } = {}) {
+    const DIA = 864e5;
+    const docTab = (tabulacoes || []).find(d => /^\s*acordo fechado\s*$/i.test(d?.sitCobranca || '') && !ehUsuarioPaguePlay(d.usuario));
+    const diaTab = docTab && /^\d{4}-\d{2}-\d{2}/.test(docTab.data || '') ? new Date(+docTab.data.slice(0, 4), +docTab.data.slice(5, 7) - 1, +docTab.data.slice(8, 10)) : docTab ? dataBR(docTab.dtStart) : null;
+    const noSistema = !!(docTab && diaTab && ultimoNoSistema && ultimoNoSistema >= new Date(+diaTab - 3 * DIA));
+    if (docTab && !noSistema) {
+      const pelaTab = acordoDaTabulacao(tabulacoes, hoje);
+      if (pelaTab && !(pelaTab.parcelado && sistema?.situacao === 'em dia')) return { tipo: pelaTab.quebra ? 'quebra' : 'acordo', acordo: pelaTab, fonte: 'pela tabulação de acordo' };
+    }
+    if (!sistema) return null;
+    if (sistema.situacao === 'em dia') return { tipo: 'acordo', acordo: sistema, fonte: 'pelo acordo do sistema' };
+    if (sistema.quebra) return { tipo: 'quebra', acordo: sistema, fonte: 'pelo acordo do sistema (parcela vencida)' };
+    // Vencido há mais tempo, mas o vínculo do «Acordo Fechado» DESTE acordo ainda está ativo: dá para pagar.
+    if (noSistema && sistema.feitoEm && diaTab >= new Date(+sistema.feitoEm - 3 * DIA)) {
+      const semLinks = (String(docTab.detalhes ?? '') + ' ' + (docTab.observacao ?? '')).replace(/https?:\/\/\S+/gi, '');
+      const prox = dataBR(String(docTab.proxCtato || '').slice(0, 10));
+      if (prox && prox >= hoje && !/pagueplay|pague\s*play/i.test(semLinks)) return { tipo: 'quebra', acordo: sistema, fonte: 'pelo acordo do sistema (vencido, vínculo ativo)' };
     }
     return null;
   }
@@ -950,7 +1045,7 @@
     module.exports = {
       Dinheiro, SETORES, calcular, renderizarModelo, MODELOS_FIXOS, normalizarContratos, normalizarContato,
       acordoDaTabulacao, setorPeloVinculo, normalizarNome, CONDICOES, VARIAVEIS_GERAIS, formatarTel, corrigirSaudacao, chaveTel, departamentoCurto, instituicaoDoPlano, instituicaoDaPasta, corenDoCliente, moda,
-      setorDaQualidade, acordoDoSistema, ultimaTabulacao, negociacaoEmAndamento, vinculoDaTabulacao, ehUsuarioPaguePlay, setorDaPasta,
+      setorDaQualidade, acordoDoSistema, acordosVigentes, escolherAcordo, ultimaTabulacao, negociacaoEmAndamento, vinculoDaTabulacao, ehUsuarioPaguePlay, setorDaPasta,
       contratosDoCadastro, conferirContratos
     };
     return;
@@ -1412,6 +1507,7 @@
         tabulacoes,
         ultimaTabulacao: ultimaTabulacao(tabulacoes),
         acordoSistema: acordoDoSistema(acordos),
+        ultimoAcordoSistema: acordosVigentes(acordos).ultimoEm,
         qualidade: q,
         setorCliente: qualidadeValida ? q.setor : doVinculo || q?.setor || null,
         setorFonte: qualidadeValida ? 'qualidade' : doVinculo ? 'vinculo' : q?.setor ? 'qualidade antiga' : null,
@@ -2426,26 +2522,19 @@
 
     /**
      * Qual abordagem vale, nesta ordem:
-     *  1. acordo ou quebra pelo «Acordo Fechado» mais recente das tabulações
-     *     (no parcelado, a parcela da vez da aba «Acordos»);
-     *  2. acordo formalizado no sistema (aba «Acordos»): em dia, ou quebra (parcela vencida há 1–2 dias);
-     *  3. última tabulação «Em negociação» com o próximo contato ainda por vir;
-     *  4. abordagem padrão.
+     *  1. acordo ou quebra (escolherAcordo, no núcleo): a aba «Acordos» manda quando já tem o
+     *     acordo da tabulação; senão, o «Acordo Fechado» mais recente das tabulações;
+     *  2. última tabulação «Em negociação» com o próximo contato ainda por vir;
+     *  3. abordagem padrão.
      */
     function situacao(dados) {
-      const pelaTab = acordoDaTabulacao(dados?.tabulacoes);
-      const sis = cfg.abordagemAcordoSistema ? dados?.acordoSistema : null;
-      const sisEmDia = sis?.situacao === 'em dia';
-      if (pelaTab && !(pelaTab.parcelado && sisEmDia)) return { tipo: pelaTab.quebra ? 'quebra' : 'acordo', acordo: pelaTab, fonte: 'pela tabulação de acordo' };
-      if (sisEmDia) return { tipo: 'acordo', acordo: sis, fonte: 'pelo acordo do sistema' };
-      if (sis?.quebra) return { tipo: 'quebra', acordo: sis, fonte: 'pelo acordo do sistema (parcela vencida)' };
-      // Parcela vencida há mais tempo, mas o vínculo do «Acordo Fechado» ainda está ativo: dá para pagar.
-      // O vínculo tem de ser de OPERADOR: «Acordo Fechado» tabulado pelo usuário PaguePlay é um acordo
-      // novo feito no PaguePlay, não prova que o acordo antigo do sistema segue de pé (03/12/2026).
-      const vinc = vinculoDaTabulacao(dados?.tabulacoes);
-      if (sis?.situacao === 'atrasado' && vinc?.tipo === 'acordo' && !ehUsuarioPaguePlay(vinc.usuario)) {
-        return { tipo: 'quebra', acordo: sis, fonte: 'pelo acordo do sistema (vencido, vínculo ativo)' };
-      }
+      const usarSistema = !!cfg.abordagemAcordoSistema;
+      const ac = escolherAcordo({
+        tabulacoes: dados?.tabulacoes,
+        sistema: usarSistema ? dados?.acordoSistema : null,
+        ultimoNoSistema: usarSistema ? dados?.ultimoAcordoSistema : null
+      });
+      if (ac) return ac;
       const neg = cfg.abordagemNegociacao ? negociacaoEmAndamento(dados?.tabulacoes) : null;
       if (neg) return { tipo: 'negociacao', negociacao: neg, fonte: 'pela última tabulação' };
       return { tipo: 'abordagem' };
