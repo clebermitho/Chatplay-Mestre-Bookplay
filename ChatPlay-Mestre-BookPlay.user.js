@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.18
+// @version      3.0.19
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.18';
+  const VERSAO = '3.0.19';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -662,6 +662,15 @@
     return { faltando, saldoNaoBate, somaComJuros, saldo };
   }
 
+  /**
+   * Contrato do Coren: anuidade do Conselho Regional («80971631 08/07/2026 CONSELHO REGION (8931)»).
+   * É regra Cofen, não faculdade: a calculadora do BookPlay não vale para ele (09/12/2026, NR 80971631:
+   * a conversa trouxe só a anuidade e o painel montou desconto do Play 4 em cima dela).
+   */
+  function ehContratoCoren(contrato) {
+    return /CONSELHO\s+REGION|\bCOREN\b|\bCOFEN\b/i.test(String(contrato?.produto || ''));
+  }
+
   /** contact do GET /contacts/{atendimento} → dados do cliente. */
   function normalizarContato(contato) {
     const c = contato || {};
@@ -1046,7 +1055,7 @@
       Dinheiro, SETORES, calcular, renderizarModelo, MODELOS_FIXOS, normalizarContratos, normalizarContato,
       acordoDaTabulacao, setorPeloVinculo, normalizarNome, CONDICOES, VARIAVEIS_GERAIS, formatarTel, corrigirSaudacao, chaveTel, departamentoCurto, instituicaoDoPlano, instituicaoDaPasta, corenDoCliente, moda,
       setorDaQualidade, acordoDoSistema, acordosVigentes, escolherAcordo, ultimaTabulacao, negociacaoEmAndamento, vinculoDaTabulacao, ehUsuarioPaguePlay, setorDaPasta,
-      contratosDoCadastro, conferirContratos
+      contratosDoCadastro, conferirContratos, ehContratoCoren
     };
     return;
   }
@@ -3671,7 +3680,9 @@ input[type=range]{width:100%;accent-color:var(--primary)}
         ui.edicoes = {};
         ui.setorManual = false;
         ui.modeloId = null;
-        ui.contratoIdx = dados.contratos.reduce((m, c, i, l) => (c.totalAberto > l[m].totalAberto ? i : m), 0);
+        // O maior em aberto, mas contrato da faculdade antes do Coren (a calculadora não vale para o Coren)
+        const peso = c => (ehContratoCoren(c) ? -1e15 : 0) + (c.totalAberto || 0);
+        ui.contratoIdx = dados.contratos.reduce((m, c, i, l) => (peso(c) > peso(l[m]) ? i : m), 0);
       }
       if (!ui.setorManual) ui.setor = detectarSetor();
     } catch (e) {
@@ -3874,6 +3885,21 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     return { faltando: c.faltando, saldoNaoBate: c.saldoNaoBate, saldo: c.saldo, soma: c.somaComJuros, trazidos };
   }
   const precisaConferir = () => !!problemaDeContratos() && ui.conferido !== ui.dados?.atendimentoId;
+  /** Contrato escolhido é a anuidade do Coren: proposta bloqueada (regra Cofen, não faculdade). */
+  const contratoCoren = () => !!ui.dados && ehContratoCoren(contratoAtual());
+
+  function avisoCoren() {
+    if (!contratoCoren()) return '';
+    const ct = contratoAtual();
+    const outros = ui.dados.contratos.filter(c => !ehContratoCoren(c));
+    const faltaFaculdade = (ui.dados.conferencia?.faltando || []).filter(c => !ehContratoCoren(c));
+    const nome = c => `<b>${esc(c.nrdoc)}</b>${c.produto ? ` (${esc(c.produto)})` : ''}`;
+    return `<div class="aviso erro aviso-coren">
+      <div><b>Contrato do Coren:</b> ${nome(ct)} é anuidade do Conselho Regional. A calculadora é dos contratos da faculdade e <b>não vale para a anuidade</b>, então a proposta fica bloqueada.</div>
+      ${outros.length ? `<div>Para negociar a faculdade, escolha acima o contrato ${outros.map(nome).join(', ')}.</div>`
+        : faltaFaculdade.length ? `<div>O contrato da faculdade ${faltaFaculdade.map(nome).join(', ')} está no cadastro, mas o ChatPlay não mandou nesta conversa. Negocie pelo sistema e avise a liderança.</div>` : ''}
+    </div>`;
+  }
 
   function avisoContratos() {
     const p = problemaDeContratos();
@@ -3948,7 +3974,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     corpo.innerHTML = `
       ${ui.erro ? `<div class="aviso erro">${esc(ui.erro)}</div>` : ''}
       ${cartaoCliente() || semConversa('Abra uma conversa e os valores do cliente aparecem aqui sozinhos. Dá para preencher à mão também.')}
-      ${avisoContratos()}
+      ${avisoCoren() || avisoContratos()}
       <div class="secao"><span>Valores da proposta</span><small>só para você ver · ${esc(SETORES[setor].nome)}</small></div>
       <div class="cartao">
         <div class="valores" id="opcoes"></div>
@@ -4074,6 +4100,18 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       previa.removeAttribute('data-hora');
       corpo.querySelector('#opcoes').innerHTML = '<div class="esqueleto" style="width:70%"></div><div class="esqueleto" style="width:50%;margin-top:10px"></div>';
       for (const id of ['bt-copiar', 'bt-colocar', 'bt-enviar']) { const b = rodape.querySelector('#' + id); if (b) b.disabled = true; }
+      return;
+    }
+    // Anuidade do Coren: sem valores e sem mensagem, nada para copiar ou enviar
+    if (contratoCoren()) {
+      previa.className = 'balao vazio';
+      previa.textContent = 'Sem proposta: o contrato escolhido é a anuidade do Coren.';
+      previa.removeAttribute('data-hora');
+      corpo.querySelector('#opcoes').innerHTML = '<div class="lista-vazia">A calculadora não vale para a anuidade do Coren.</div>';
+      for (const id of ['bt-copiar', 'bt-colocar', 'bt-enviar']) {
+        const b = rodape.querySelector('#' + id);
+        if (b) { b.disabled = true; b.title = 'Contrato do Coren: a calculadora não vale para a anuidade'; }
+      }
       return;
     }
     const p = montarProposta();
