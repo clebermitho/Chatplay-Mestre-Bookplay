@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatPlay Mestre
 // @namespace    chatplay.mestre
-// @version      3.0.19
+// @version      3.0.20
 // @description  Calculadora de propostas, abordagem automática, vínculo da tabulação, sinalizados com aviso, retomada em lote, setor na fila, contagem por cliente e WallPaper — integrado ao ChatPlay do CRM.
 // @author       Elite Team
 // @match        https://crm.bookplay.com.br/*
@@ -50,7 +50,7 @@
 (function () {
   'use strict';
 
-  const VERSAO = '3.0.19';
+  const VERSAO = '3.0.20';
   /** Carteira desta versão: 'cofen' (crm.pagueplay.com.br) ou 'bookplay' (crm.bookplay.com.br). */
   const CARTEIRA = 'bookplay';
   // Rótulo pelo endereço aberto; as regras do cliente (Coren, Faculdade, Bookplay…) são as mesmas nos dois
@@ -153,6 +153,8 @@
   /**
    * O cálculo inteiro, num lugar só. Entrada em centavos.
    * opcoes.parcelasCartao: 12 ou 21 (só a quitação no cartão usa).
+   * opcoes.deComJuros (em atraso): o «de» da quitação (QUITACAO_SEM_DESCONTO) é o total COM multa e
+   * juros do contrato (entrada.totalComJuros), como no «Saldo total». O desconto continua sobre o sem juros.
    */
   function calcular(setorId, entrada, descontos, opcoes = {}) {
     const setor = SETORES[setorId];
@@ -223,9 +225,13 @@
       const juncaoBase = valorAtraso + vp;
       const jun = D.tetoReal(D.desconto(juncaoBase, pct('juncao')));
       const atr = D.tetoReal(D.desconto(valorAtraso, pct('atraso')));
+      // Pedido de 09/12/2026 (Brunno): «de R$ 7.628,13 por R$ 511,00» em vez de «de R$ 1.020,30»
+      const comJuros = e.totalComJuros > total ? e.totalComJuros : total;
       Object.assign(moeda, {
         VALOR_PARCELA: vp,
-        QUITACAO_SEM_DESCONTO: total,
+        QUITACAO_SEM_DESCONTO: opcoes.deComJuros ? comJuros : total,
+        VALOR_SEM_JUROS: total,
+        VALOR_TOTAL_JUROS: comJuros,
         QUITACAO_DESCONTO: quit,
         QUITACAO_12X: D.dividir(quit, nx, true),
         ANUIDADE_SEM_DESCONTO: vp * 12,
@@ -337,11 +343,12 @@
   const TODOS_ATRASO = ['atraso', 'atrasoSimples'];
   const CALCULO = ['atraso', 'atrasoSimples', 'atualizado', 'emDia'];
   const VARIAVEIS = [
-    { nome: 'QUITACAO_SEM_DESCONTO', desc: 'Total sem desconto', tipos: CALCULO },
+    { nome: 'QUITACAO_SEM_DESCONTO', desc: 'Total sem desconto (em atraso: com multa e juros, se a opção estiver ligada)', tipos: CALCULO },
+    { nome: 'VALOR_SEM_JUROS', desc: 'Total em aberto sem multa e juros', tipos: TODOS_ATRASO },
     { nome: 'QUITACAO_DESCONTO', desc: 'Quitação com desconto', tipos: CALCULO },
     { nome: 'QUITACAO_12X', desc: 'Parcela da quitação no cartão (12× ou 21×)', tipos: CALCULO },
     { nome: 'PARCELAS_CARTAO', desc: 'Vezes no cartão: 12 ou 21', tipos: CALCULO },
-    { nome: 'VALOR_TOTAL_JUROS', desc: 'Débito atualizado (com juros)', tipos: ['atualizado'] },
+    { nome: 'VALOR_TOTAL_JUROS', desc: 'Débito atualizado (com multa e juros)', tipos: [...TODOS_ATRASO, 'atualizado'] },
     { nome: 'VALOR_PARCELA', desc: 'Valor da parcela', tipos: [...TODOS_ATRASO, 'emDia'] },
     { nome: 'QTD_PARCELAS_ATRASO', desc: 'Quantas parcelas em atraso', tipos: TODOS_ATRASO },
     { nome: 'ATRASO_SEM_DESCONTO', desc: 'Atraso sem desconto', tipos: TODOS_ATRASO },
@@ -1092,7 +1099,7 @@
       versao: 4,
       operador: '',
       modulos: Object.fromEntries(Object.keys(MODULOS).map(k => [k, true])),
-      calc: { setores, pixAuto: true, parcelasCartao: 12, ultimoSetor: null, diasQualidade: 30 },
+      calc: { setores, pixAuto: true, parcelasCartao: 12, ultimoSetor: null, diasQualidade: 30, deComJuros: true },
       modelos: [],
       modeloPadrao: {},
       abordagemAuto: true,
@@ -3698,10 +3705,13 @@ input[type=range]{width:100%;accent-color:var(--primary)}
     if (!ct) return {};
     return {
       totalAberto: ct.totalAberto, valorParcela: ct.valorParcela, qtdAtraso: ct.qtdAtraso, valorAtraso: ct.valorAtraso,
-      totalAtualizado: ct.totalAtualizado || ct.saldoAtualizado || ct.totalAberto, qtdRestantes: ct.qtdAbertas
+      totalAtualizado: ct.totalAtualizado || ct.saldoAtualizado || ct.totalAberto, qtdRestantes: ct.qtdAbertas,
+      totalComJuros: ct.totalComJuros || 0
     };
   }
-  const entradaAtual = () => ({ ...entradaDoContrato(contratoAtual()), ...ui.edicoes });
+  // Total em aberto mexido à mão: o «com multa e juros» do contrato deixa de valer (o «de» volta ao sem juros)
+  const entradaAtual = () => ({ ...entradaDoContrato(contratoAtual()), ...ui.edicoes, ...('totalAberto' in ui.edicoes ? { totalComJuros: 0 } : {}) });
+  const opcoesDoCalculo = () => ({ pixAuto: cfg.calc.pixAuto, parcelasCartao: cfg.calc.parcelasCartao, deComJuros: cfg.calc.deComJuros !== false });
   const diasAtrasoAtual = () => ui.dados?.cliente?.diasAtraso ?? contratoAtual()?.maiorAtraso ?? null;
   const setoresAtivos = () => ORDEM_SETORES.filter(id => cfg.calc.setores[id].ativo);
 
@@ -3727,7 +3737,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
   }
 
   function montarProposta(setor = ui.setor, modelo = null, entrada = entradaAtual()) {
-    const r = calcular(setor, entrada, cfg.calc.setores[setor]?.descontos, { pixAuto: cfg.calc.pixAuto, parcelasCartao: cfg.calc.parcelasCartao });
+    const r = calcular(setor, entrada, cfg.calc.setores[setor]?.descontos, opcoesDoCalculo());
     const cli = ui.dados?.cliente || {};
     const vars = {
       SAUDACAO: saudacaoDaHora(), NOME: cli.nome || '', PRIMEIRO_NOME: primeiroNome(cli.nome), OPERADOR: cfg.operador || '',
@@ -3942,14 +3952,14 @@ input[type=range]{width:100%;accent-color:var(--primary)}
   // ── Aba Proposta ────────────────────────────────────────────────────────
 
   function opcoesDaProposta(setor, texto) {
-    const r = calcular(setor, entradaAtual(), cfg.calc.setores[setor]?.descontos, { pixAuto: cfg.calc.pixAuto, parcelasCartao: cfg.calc.parcelasCartao });
+    const r = calcular(setor, entradaAtual(), cfg.calc.setores[setor]?.descontos, opcoesDoCalculo());
     const f = Dinheiro.formatar;
     const m = r.moeda, c = r.condicoes;
     const usa = k => String(texto || '').includes(`{{${k}}}`);
     const nx = r.numeros.PARCELAS_CARTAO;
     const lista = [];
     const por = (nome, de, valor, extra, principal = false) => lista.push({ nome, de: de ? f(de) : '', por: f(valor), extra, principal });
-    if (usa('QUITACAO_DESCONTO')) por('Quitação', m.VALOR_TOTAL_JUROS || m.QUITACAO_SEM_DESCONTO, m.QUITACAO_DESCONTO, `ou ${nx}× de ${f(m.QUITACAO_12X)}`, true);
+    if (usa('QUITACAO_DESCONTO')) por('Quitação', SETORES[setor].tipo === 'atualizado' ? m.VALOR_TOTAL_JUROS || m.QUITACAO_SEM_DESCONTO : m.QUITACAO_SEM_DESCONTO, m.QUITACAO_DESCONTO, `ou ${nx}× de ${f(m.QUITACAO_12X)}`, true);
     if (c.TEM_ANUIDADE && usa('ANUIDADE_DESCONTO')) por('Anuidade', m.ANUIDADE_SEM_DESCONTO, m.ANUIDADE_DESCONTO, `ou 12× de ${f(m.ANUIDADE_12X)}`);
     if (c.TEM_SEMESTRAL && usa('SEMESTRAL_DESCONTO')) por('Semestral', m.SEMESTRAL_SEM_DESCONTO, m.SEMESTRAL_DESCONTO, `ou 6× de ${f(m.SEMESTRAL_6X)}`);
     if ((c.TEM_JUNCAO || SETORES[setor].tipo === 'emDia') && usa('JUNCAO_DESCONTO')) por('Junção', m.JUNCAO_SEM_DESCONTO, m.JUNCAO_DESCONTO, 'vencimento hoje');
@@ -4000,6 +4010,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
               <button type="button" data-n="12" aria-pressed="${cfg.calc.parcelasCartao !== 21}">12×</button><button type="button" data-n="21" aria-pressed="${cfg.calc.parcelasCartao === 21}">21×</button></div></div>
             ${tipo === 'emDia' ? `<label class="linha"><span class="sub-rotulo" style="margin:0">PIX automático</span>${chave('id="chk-pix"', cfg.calc.pixAuto, 'PIX automático')}</label>` : ''}
           </div>
+          ${tipo === 'atraso' || tipo === 'atrasoSimples' ? `<label class="opcao" style="padding:0"><div><b>Quitação «de» com multa e juros</b><small>Na mensagem, a quitação sai «de» o total atualizado do contrato (o «Saldo total»), não o sem juros. O desconto não muda.</small></div>${chave('id="chk-de-juros"', cfg.calc.deComJuros !== false, 'Quitação com multa e juros')}</label>` : ''}
         </div>
       </div>
       <div class="secao"><span>Mensagem para o cliente</span><small>é isto que ele recebe</small></div>
@@ -4057,6 +4068,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       resultadoProposta();
     }));
     corpo.querySelector('#chk-pix')?.addEventListener('change', e => { cfg.calc.pixAuto = e.target.checked; salvarCfg(); resultadoProposta(); });
+    corpo.querySelector('#chk-de-juros')?.addEventListener('change', e => { cfg.calc.deComJuros = e.target.checked; salvarCfg(); resultadoProposta(); });
     corpo.querySelectorAll('[data-desconto]').forEach(inp => {
       inp.addEventListener('input', () => {
         const v = parseFloat(inp.value.replace(',', '.'));
@@ -4594,6 +4606,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       <div class="dica" style="margin-top:-6px">Ordem do setor: agendamento recente no «Setor de qualidade» → «Setor Vinculado» → faixa de dias em atraso.</div>
       <div class="cartao">
         <div class="setor-cfg"><div class="dias">Agendamento da qualidade vale por <input class="entrada" type="number" min="1" max="365" id="aj-dias-qual" value="${cfg.calc.diasQualidade}"> dias</div></div>
+        <label class="opcao"><div><b>Quitação «de» com multa e juros</b><small>Play 1 a 5: na mensagem, a quitação sai «de» o total atualizado do contrato (o «Saldo total»), não o sem juros. O desconto continua sobre o sem juros.</small></div>${chave('id="aj-de-juros"', cfg.calc.deComJuros !== false, 'Quitação com multa e juros')}</label>
         ${ORDEM_SETORES.map(id => {
           const s = cfg.calc.setores[id];
           return `<div class="setor-cfg ${s.ativo ? '' : 'desligado'}">
@@ -4661,6 +4674,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
       salvarCfg();
       cacheClientes.clear();
     });
+    corpo.querySelector('#aj-de-juros')?.addEventListener('change', e => { cfg.calc.deComJuros = e.target.checked; salvarCfg(); });
     corpo.querySelector('#aj-crono-auto')?.addEventListener('change', e => { cfg.crono.auto = e.target.checked; salvarCfg(); });
     corpo.querySelector('#aj-crono')?.addEventListener('input', e => { cfg.crono.minutos = Math.max(1, parseInt(e.target.value || '60', 10) || 60); salvarCfg(); });
     corpo.querySelector('#aj-crono-alerta')?.addEventListener('input', e => { cfg.crono.alertaMin = Math.max(0, parseInt(e.target.value || '0', 10) || 0); salvarCfg(); });
